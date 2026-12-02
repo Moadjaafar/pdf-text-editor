@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Text Editor</title>
+<!--
+  Standalone version: everything runs in the browser (PyMuPDF via Pyodide/WebAssembly).
+  No server needed. PDFs never leave the device. Needs internet the first time to load
+  the PDF engine (~20 MB, then cached by the browser).
+-->
+<script src="https://cdn.jsdelivr.net/pyodide/v0.29.0/full/pyodide.js"></script>
+<style>
+  :root {
+    --ink: #1d232b; --muted: #6b7480; --line: #dfe3e8; --bg: #eef0f3;
+    --accent: #2457d6; --accent-soft: rgba(36,87,214,.12); --warn: #c2410c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  header {
+    position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 18px; background: #fff; border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 650; }
+  header .name { color: var(--muted); flex: 1; min-width: 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button, .btn {
+    font: inherit; padding: 7px 13px; border-radius: 7px; border: 1px solid var(--line);
+    background: #fff; color: var(--ink); cursor: pointer; white-space: nowrap;
+  }
+  button:hover:not(:disabled), .btn:hover { border-color: #b9c1cb; }
+  button:disabled, .btn.disabled { opacity: .45; cursor: default; pointer-events: none; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { background: #1d49b8; }
+  button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  select, input[type=number] { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px; }
+
+  #drop {
+    max-width: 560px; margin: 12vh auto; padding: 56px 32px; text-align: center; background: #fff;
+    border: 2px dashed #c3cad3; border-radius: 14px; cursor: pointer; transition: .15s;
+  }
+  #drop.over { border-color: var(--accent); background: #f5f8ff; }
+  #drop.busy { cursor: progress; }
+  #drop h2 { margin: 0 0 6px; font-size: 20px; }
+  #drop p { margin: 0; color: var(--muted); }
+  #drop .engine { margin-top: 18px; font-size: 13px; color: var(--muted); }
+  #drop .engine.ready { color: #15803d; }
+
+  #viewer { display: none; padding: 24px 0 80px; }
+  .page {
+    position: relative; margin: 0 auto 24px; background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,.12), 0 6px 20px rgba(0,0,0,.06);
+  }
+  .page img { display: block; width: 100%; height: 100%; user-select: none; }
+  .page .pno { position: absolute; left: -46px; top: 0; color: var(--muted); font-size: 12px; }
+  .line { position: absolute; border-radius: 2px; cursor: text; outline: 1px solid transparent; transition: background .1s; }
+  .line:hover { background: var(--accent-soft); outline-color: rgba(36,87,214,.5); }
+  .line.sel { background: var(--accent-soft); outline: 2px solid var(--accent); }
+  body.add-mode .page { cursor: crosshair; }
+  body.add-mode .line { pointer-events: none; }
+  .loading::after {
+    content: "Updating…"; position: absolute; inset: 0; display: grid; place-items: center;
+    background: rgba(255,255,255,.55); color: var(--muted); font-weight: 600;
+  }
+
+  #editor {
+    position: absolute; z-index: 30; display: none; width: min(400px, calc(100vw - 20px)); padding: 14px;
+    background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 12px 34px rgba(0,0,0,.18);
+  }
+  #editor .orig { font-size: 12px; color: var(--muted); margin-bottom: 6px; word-break: break-word; }
+  #editor textarea {
+    width: 100%; min-height: 64px; resize: vertical; padding: 8px; font: 15px/1.4 system-ui, sans-serif;
+    border: 1px solid #c3cad3; border-radius: 7px;
+  }
+  #editor textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  #editor .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  #editor .row label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 13px; }
+  #editor input[type=number] { width: 64px; }
+  #editor input[type=color] { width: 34px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 6px; }
+  #editor .toggle { padding: 4px 10px; font-weight: 700; }
+  #editor .toggle.i { font-style: italic; font-weight: 500; font-family: Georgia, serif; }
+  #editor .actions { justify-content: flex-end; margin-top: 14px; }
+  #editor .actions .spacer { flex: 1; }
+  #editor .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+  #toast {
+    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 50;
+    padding: 9px 16px; border-radius: 8px; background: var(--ink); color: #fff; display: none;
+  }
+  #toast.err { background: var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1>PDF Text Editor</h1>
+  <span class="name" id="docName"></span>
+  <button id="addBtn" disabled title="Click anywhere on a page to add new text">+ Add text</button>
+  <button id="undoBtn" disabled>Undo</button>
+  <select id="zoomSel" title="Zoom">
+    <option value="1">100%</option><option value="1.25">125%</option>
+    <option value="1.5" selected>150%</option><option value="2">200%</option>
+  </select>
+  <label class="btn disabled" id="openBtn">Open PDF<input type="file" id="fileInput" accept="application/pdf,.pdf" hidden></label>
+  <button id="dlBtn" class="primary" disabled>Download PDF</button>
+</header>
+
+<div id="drop" class="busy">
+  <h2>Drop a PDF here</h2>
+  <p>or click to choose a file. Then click any line of text to edit it.</p>
+  <div class="engine" id="engineStatus">Loading the PDF engine… (first time takes a moment)</div>
+</div>
+
+<div id="viewer"></div>
+
+<div id="editor">
+  <div class="orig" id="edOrig"></div>
+  <textarea id="edText" spellcheck="true"></textarea>
+  <div class="row">
+    <select id="edFamily" title="Font">
+      <option value="sans">Sans (Helvetica)</option>
+      <option value="serif">Serif (Times)</option>
+      <option value="mono">Mono (Courier)</option>
+    </select>
+    <label>Size <input type="number" id="edSize" min="3" max="200" step="0.5"></label>
+    <input type="color" id="edColor" title="Text colour">
+    <button class="toggle" id="edBold" type="button">B</button>
+    <button class="toggle i" id="edItalic" type="button">I</button>
+  </div>
+  <div class="row" id="fitRow">
+    <label><input type="checkbox" id="edFit" checked> Shrink to fit the original width</label>
+  </div>
+  <div class="row actions">
+    <button id="edDelete" type="button">Delete line</button>
+    <span class="spacer"></span>
+    <button id="edCancel" type="button">Cancel</button>
+    <button id="edApply" class="primary" type="button">Apply</button>
+  </div>
+  <div class="hint">Ctrl+Enter to apply · Esc to cancel</div>
+</div>
+
+<div id="toast"></div>
+
+<!-- ======================= PDF engine (Python, runs in the browser) ======================= -->
+<script type="text/python" id="pycode">
+import json
+from collections import Counter
+import pymupdf as fitz
+from pyodide.ffi import to_js
+
+MAX_UNDO = 30
+S = {"versions": [], "doc": None}
+
+
+def _reopen():
+    if S["doc"] is not None:
+        S["doc"].close()
+    S["doc"] = fitz.open("pdf", S["versions"][-1])
+
+
+def int_to_rgb(c):
+    return ((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255
+
+
+def rgb_to_hex(rgb):
+    return "#%02x%02x%02x" % tuple(int(round(v * 255)) for v in rgb)
+
+
+def hex_to_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def pick_font(bold, italic, family):
+    table = {
+        "sans": {(0, 0): "helv", (1, 0): "hebo", (0, 1): "heit", (1, 1): "hebi"},
+        "serif": {(0, 0): "tiro", (1, 0): "tibo", (0, 1): "tiit", (1, 1): "tibi"},
+        "mono": {(0, 0): "cour", (1, 0): "cobo", (0, 1): "coit", (1, 1): "cobi"},
+    }
+    return table.get(family, table["sans"])[(int(bool(bold)), int(bool(italic)))]
+
+
+def guess_family(font_name, flags):
+    n = font_name.lower()
+    if flags & 8 or any(k in n for k in ("courier", "mono", "consol")):
+        return "mono"
+    if flags & 4 or any(k in n for k in ("times", "serif", "roman", "georgia", "garamond", "cambria")):
+        if "sans" not in n:
+            return "serif"
+    return "sans"
+
+
+def background_color(page, rect):
+    try:
+        pix = page.get_pixmap(clip=rect, dpi=72, alpha=False)
+        w, h = pix.width, pix.height
+        if w < 2 or h < 2:
+            return (1, 1, 1)
+        pts = [(x, 0) for x in range(w)] + [(x, h - 1) for x in range(w)] + \
+              [(0, y) for y in range(h)] + [(w - 1, y) for y in range(h)]
+        col = Counter(pix.pixel(x, y) for x, y in pts).most_common(1)[0][0]
+        return tuple(v / 255 for v in col[:3])
+    except Exception:
+        return (1, 1, 1)
+
+
+def load(js_bytes):
+    data = bytes(js_bytes.to_py())
+    doc = fitz.open("pdf", data)
+    try:
+        if doc.needs_pass:
+            raise ValueError("This PDF is password-protected.")
+        pages = [{"w": p.rect.width, "h": p.rect.height} for p in doc]
+    finally:
+        doc.close()
+    S["versions"] = [data]
+    _reopen()
+    return json.dumps(pages)
+
+
+def render(pno, zoom):
+    pix = S["doc"][int(pno)].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    return to_js(memoryview(pix.tobytes("png")))
+
+
+def lines(pno):
+    page = S["doc"][int(pno)]
+    out = []
+    data = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
+    for b in data["blocks"]:
+        if b.get("type") != 0:
+            continue
+        for l in b["lines"]:
+            spans = [s for s in l["spans"] if s["text"].strip()]
+            if not spans or l["dir"] != (1.0, 0.0):
+                continue
+            text = "".join(s["text"] for s in l["spans"]).strip()
+            s0 = max(spans, key=lambda s: len(s["text"]))
+            r = fitz.Rect(spans[0]["bbox"])
+            for s in spans[1:]:
+                r |= fitz.Rect(s["bbox"])
+            flags, name = s0["flags"], s0["font"]
+            out.append({
+                "text": text,
+                "bbox": [round(v, 2) for v in r],
+                "origin": [round(spans[0]["origin"][0], 2), round(s0["origin"][1], 2)],
+                "size": round(s0["size"], 2),
+                "font": name,
+                "family": guess_family(name, flags),
+                "bold": bool(flags & 16) or "bold" in name.lower(),
+                "italic": bool(flags & 2) or "italic" in name.lower() or "oblique" in name.lower(),
+                "color": rgb_to_hex(int_to_rgb(s0["color"])),
+            })
+    return json.dumps(out)
+
+
+def edit(body_json):
+    body = json.loads(body_json)
+    doc = fitz.open("pdf", S["versions"][-1])
+    try:
+        page = doc[int(body["page"])]
+        text = str(body.get("text", ""))
+        size = float(body.get("size", 11))
+        color = hex_to_rgb(body.get("color", "#000000"))
+        font = pick_font(body.get("bold"), body.get("italic"), body.get("family", "sans"))
+        origin = fitz.Point(*body["origin"])
+        max_width = None
+        if body.get("action") == "replace":
+            rect = fitz.Rect(body["bbox"])
+            max_width = rect.width if body.get("fit") else None
+            bg = background_color(page, rect + (-1, -1, 1, 1))
+            pad = rect.height * 0.15
+            red = fitz.Rect(rect.x0 - 0.5, rect.y0 + pad, rect.x1 + 0.5, rect.y1 - pad)
+            page.add_redact_annot(red, fill=bg)
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                  graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
+        if text.strip():
+            if max_width:
+                width = fitz.get_text_length(text, fontname=font, fontsize=size)
+                if width > max_width:
+                    size = max(size * max_width / width, 3)
+            page.insert_text(origin, text, fontsize=size, fontname=font, color=color)
+        new = doc.tobytes(garbage=3, deflate=True)
+    finally:
+        doc.close()
+    S["versions"].append(new)
+    if len(S["versions"]) > MAX_UNDO + 1:
+        del S["versions"][1]  # always keep the original as the oldest version
+    _reopen()
+    return len(S["versions"]) - 1
+
+
+def undo():
+    if len(S["versions"]) > 1:
+        S["versions"].pop()
+        _reopen()
+    return len(S["versions"]) - 1
+
+
+def download():
+    return to_js(memoryview(S["versions"][-1]))
+</script>
+
+<!-- ======================= User interface ======================= -->
+<script>
+const $ = s => document.querySelector(s);
+const state = { pages: [], zoom: 1.5, version: 0, current: null, addMode: false, name: "document", ready: false };
+let PY = null;  // python functions
+
+function toast(msg, err = false) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = err ? "err" : ""; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", err ? 5000 : 2200);
+}
+const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+const toBytes = v => (v && typeof v.toJs === "function") ? v.toJs() : v;
+
+// ------------------------------------------------------------ engine start
+(async () => {
+  try {
+    const pyodide = await loadPyodide();
+    await pyodide.loadPackage("pymupdf");
+    pyodide.runPython($("#pycode").textContent);
+    const g = n => pyodide.globals.get(n);
+    PY = { load: g("load"), render: g("render"), lines: g("lines"), edit: g("edit"), undo: g("undo"), download: g("download") };
+    state.ready = true;
+    const s = $("#engineStatus"); s.textContent = "PDF engine ready ✓"; s.classList.add("ready");
+    $("#drop").classList.remove("busy");
+    $("#openBtn").classList.remove("disabled");
+  } catch (e) {
+    console.error(e);
+    $("#engineStatus").textContent = "Could not load the PDF engine. Check your internet connection and reload the page.";
+  }
+})();
+
+// ------------------------------------------------------------ open
+async function openFile(file) {
+  if (!file || !state.ready) return;
+  $("#drop").querySelector("h2").textContent = "Opening…";
+  await nextFrame();
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    state.pages = JSON.parse(PY.load(buf));
+    state.version = 0;
+    state.name = file.name.replace(/\.pdf$/i, "") || "document";
+    $("#docName").textContent = file.name;
+    $("#drop").style.display = "none";
+    $("#viewer").style.display = "block";
+    ["#addBtn", "#dlBtn"].forEach(s => $(s).disabled = false);
+    updateUndo();
+    buildPages();
+  } catch (e) {
+    console.error(e);
+    toast("Could not open PDF: " + String(e.message || e).split("\n").filter(Boolean).pop(), true);
+  } finally {
+    $("#drop").querySelector("h2").textContent = "Drop a PDF here";
+  }
+}
+
+$("#fileInput").onchange = e => { openFile(e.target.files[0]); e.target.value = ""; };
+const drop = $("#drop");
+drop.onclick = () => state.ready && $("#fileInput").click();
+["dragenter", "dragover"].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+document.addEventListener("drop", e => openFile(e.dataTransfer.files[0]));
+
+// ------------------------------------------------------------ rendering
+let io = null;
+function buildPages() {
+  const v = $("#viewer"); v.innerHTML = "";
+  if (io) io.disconnect();
+  io = new IntersectionObserver(entries => entries.forEach(en => {
+    if (en.isIntersecting && !en.target.dataset.loaded) { en.target.dataset.loaded = 1; renderPage(+en.target.dataset.pno); }
+  }), { rootMargin: "600px" });
+  state.pages.forEach((p, i) => {
+    const el = document.createElement("div");
+    el.className = "page"; el.dataset.pno = i;
+    el.innerHTML = `<span class="pno">${i + 1}</span><img alt="Page ${i + 1}">`;
+    v.appendChild(el);
+    sizePage(el);
+    el.addEventListener("click", e => onPageClick(e, el));
+    io.observe(el);
+  });
+}
+
+function sizePage(el) {
+  const p = state.pages[+el.dataset.pno];
+  el.style.width = p.w * state.zoom + "px";
+  el.style.height = p.h * state.zoom + "px";
+}
+
+// render one page at a time so the UI stays responsive
+let queue = Promise.resolve();
+function renderPage(pno) { queue = queue.then(() => doRender(pno)).catch(console.error); return queue; }
+
+async function doRender(pno) {
+  const el = $(`.page[data-pno="${pno}"]`);
+  if (!el) return;
+  await nextFrame();
+  const img = el.querySelector("img");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const png = toBytes(PY.render(pno, state.zoom * dpr));
+  const url = URL.createObjectURL(new Blob([png], { type: "image/png" }));
+  await new Promise(res => { img.onload = img.onerror = res; img.src = url; });
+  if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+  img.dataset.url = url;
+  const lines = JSON.parse(PY.lines(pno));
+  el.querySelectorAll(".line").forEach(n => n.remove());
+  const z = state.zoom;
+  for (const ln of lines) {
+    const d = document.createElement("div");
+    d.className = "line";
+    const [x0, y0, x1, y1] = ln.bbox;
+    Object.assign(d.style, { left: x0 * z - 2 + "px", top: y0 * z - 1 + "px", width: (x1 - x0) * z + 4 + "px", height: (y1 - y0) * z + 2 + "px" });
+    d.title = ln.text;
+    d.addEventListener("click", e => { e.stopPropagation(); openEditor({ ...ln, page: pno, action: "replace" }, d); });
+    el.appendChild(d);
+  }
+  el.classList.remove("loading");
+}
+
+// ------------------------------------------------------------ editor
+function onPageClick(e, el) {
+  if (!state.addMode) return;
+  const r = el.getBoundingClientRect();
+  const x = (e.clientX - r.left) / state.zoom, y = (e.clientY - r.top) / state.zoom;
+  openEditor({ page: +el.dataset.pno, action: "add", text: "", origin: [x, y + 4], size: 12,
+               family: "sans", bold: false, italic: false, color: "#000000" }, null, e.pageX, e.pageY);
+}
+
+function openEditor(item, anchorEl, px, py) {
+  closeEditor();
+  state.current = item;
+  const ed = $("#editor");
+  $("#edOrig").textContent = item.action === "replace" ? `Original: "${item.text}"  ·  ${item.font} ${item.size}pt` : "New text";
+  $("#edText").value = item.text;
+  $("#edFamily").value = item.family;
+  $("#edSize").value = item.size;
+  $("#edColor").value = item.color;
+  $("#edBold").classList.toggle("active", item.bold);
+  $("#edItalic").classList.toggle("active", item.italic);
+  $("#fitRow").style.display = item.action === "replace" ? "" : "none";
+  $("#edDelete").style.display = item.action === "replace" ? "" : "none";
+  if (anchorEl) {
+    anchorEl.classList.add("sel");
+    const r = anchorEl.getBoundingClientRect();
+    px = r.left + window.scrollX; py = r.bottom + window.scrollY + 6;
+  }
+  ed.style.display = "block";
+  const maxX = window.scrollX + document.documentElement.clientWidth - ed.offsetWidth - 10;
+  ed.style.left = Math.max(10, Math.min(px, maxX)) + "px";
+  ed.style.top = py + "px";
+  const t = $("#edText"); t.focus(); t.select();
+}
+
+function closeEditor() {
+  $("#editor").style.display = "none";
+  document.querySelectorAll(".line.sel").forEach(n => n.classList.remove("sel"));
+  state.current = null;
+}
+
+["#edBold", "#edItalic"].forEach(s => $(s).onclick = () => $(s).classList.toggle("active"));
+$("#edCancel").onclick = closeEditor;
+$("#edApply").onclick = () => applyEdit(false);
+$("#edDelete").onclick = () => applyEdit(true);
+$("#edText").addEventListener("keydown", e => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); applyEdit(false); }
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") { closeEditor(); setAddMode(false); }
+  if (e.key === "z" && (e.ctrlKey || e.metaKey) && !e.target.closest("textarea")) { e.preventDefault(); undo(); }
+});
+document.addEventListener("mousedown", e => {
+  if (state.current && !e.target.closest("#editor") && !e.target.closest(".line") && !state.addMode) closeEditor();
+});
+
+async function applyEdit(del) {
+  const it = state.current;
+  if (!it) return;
+  const text = del ? "" : $("#edText").value.replace(/\n/g, " ");
+  const body = {
+    page: it.page, action: it.action, bbox: it.bbox, origin: it.origin, text,
+    size: parseFloat($("#edSize").value) || it.size,
+    color: $("#edColor").value, family: $("#edFamily").value,
+    bold: $("#edBold").classList.contains("active"), italic: $("#edItalic").classList.contains("active"),
+    fit: $("#edFit").checked,
+  };
+  const unchanged = it.action === "replace" && !del && text === it.text && body.size === it.size &&
+    body.color === it.color && body.family === it.family && body.bold === it.bold && body.italic === it.italic;
+  if (unchanged || (it.action === "add" && !text.trim())) { closeEditor(); return; }
+  closeEditor();
+  if (it.action === "add") setAddMode(false);
+  const pageEl = $(`.page[data-pno="${it.page}"]`);
+  pageEl.classList.add("loading");
+  await nextFrame();
+  try {
+    state.version = PY.edit(JSON.stringify(body));
+    updateUndo();
+    await renderPage(it.page);
+  } catch (e) {
+    console.error(e);
+    pageEl.classList.remove("loading");
+    toast("Edit failed: " + String(e.message || e).split("\n").filter(Boolean).pop(), true);
+  }
+}
+
+// ------------------------------------------------------------ toolbar
+function setAddMode(on) {
+  state.addMode = on;
+  document.body.classList.toggle("add-mode", on);
+  $("#addBtn").classList.toggle("active", on);
+  if (on) toast("Click on a page where the new text should go");
+}
+$("#addBtn").onclick = () => { closeEditor(); setAddMode(!state.addMode); };
+
+function updateUndo() { $("#undoBtn").disabled = state.version === 0; }
+function undo() {
+  if (!PY || state.version === 0) return;
+  closeEditor();
+  state.version = PY.undo();
+  updateUndo();
+  rerenderAll();
+}
+$("#undoBtn").onclick = undo;
+
+function rerenderAll() {
+  document.querySelectorAll(".page").forEach(el => {
+    sizePage(el);
+    if (el.dataset.loaded) renderPage(+el.dataset.pno);
+  });
+}
+$("#zoomSel").onchange = e => { state.zoom = parseFloat(e.target.value); closeEditor(); rerenderAll(); };
+
+$("#dlBtn").onclick = () => {
+  const bytes = toBytes(PY.download());
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: `${state.name}-edited.pdf` });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Text Editor</title>
+<style>
+  :root {
+    --ink: #1d232b; --muted: #6b7480; --line: #dfe3e8; --bg: #eef0f3;
+    --accent: #2457d6; --accent-soft: rgba(36,87,214,.12); --warn: #c2410c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  header {
+    position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 10px;
+    padding: 10px 18px; background: #fff; border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 650; }
+  header .name { color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button, .btn {
+    font: inherit; padding: 7px 13px; border-radius: 7px; border: 1px solid var(--line);
+    background: #fff; color: var(--ink); cursor: pointer; white-space: nowrap;
+  }
+  button:hover:not(:disabled), .btn:hover { border-color: #b9c1cb; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { background: #1d49b8; }
+  button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  select, input[type=number] { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px; }
+
+  #drop {
+    max-width: 560px; margin: 12vh auto; padding: 56px 32px; text-align: center; background: #fff;
+    border: 2px dashed #c3cad3; border-radius: 14px; cursor: pointer; transition: .15s;
+  }
+  #drop.over { border-color: var(--accent); background: #f5f8ff; }
+  #drop h2 { margin: 0 0 6px; font-size: 20px; }
+  #drop p { margin: 0; color: var(--muted); }
+
+  #viewer { display: none; padding: 24px 0 80px; }
+  .page {
+    position: relative; margin: 0 auto 24px; background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,.12), 0 6px 20px rgba(0,0,0,.06);
+  }
+  .page img { display: block; width: 100%; height: 100%; user-select: none; }
+  .page .pno { position: absolute; left: -46px; top: 0; color: var(--muted); font-size: 12px; }
+  .line {
+    position: absolute; border-radius: 2px; cursor: text;
+    outline: 1px solid transparent; transition: background .1s;
+  }
+  .line:hover { background: var(--accent-soft); outline-color: rgba(36,87,214,.5); }
+  .line.sel { background: var(--accent-soft); outline: 2px solid var(--accent); }
+  body.add-mode .page { cursor: crosshair; }
+  body.add-mode .line { pointer-events: none; }
+  .loading::after {
+    content: "Updating…"; position: absolute; inset: 0; display: grid; place-items: center;
+    background: rgba(255,255,255,.55); color: var(--muted); font-weight: 600;
+  }
+
+  #editor {
+    position: absolute; z-index: 30; display: none; width: 400px; padding: 14px;
+    background: #fff; border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 12px 34px rgba(0,0,0,.18);
+  }
+  #editor .orig { font-size: 12px; color: var(--muted); margin-bottom: 6px; word-break: break-word; }
+  #editor textarea {
+    width: 100%; min-height: 64px; resize: vertical; padding: 8px; font: 15px/1.4 system-ui, sans-serif;
+    border: 1px solid #c3cad3; border-radius: 7px;
+  }
+  #editor textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  #editor .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  #editor .row label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 13px; }
+  #editor input[type=number] { width: 64px; }
+  #editor input[type=color] { width: 34px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 6px; }
+  #editor .toggle { padding: 4px 10px; font-weight: 700; }
+  #editor .toggle.i { font-style: italic; font-weight: 500; font-family: Georgia, serif; }
+  #editor .actions { justify-content: flex-end; margin-top: 14px; }
+  #editor .actions .spacer { flex: 1; }
+  #editor .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+  #toast {
+    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 50;
+    padding: 9px 16px; border-radius: 8px; background: var(--ink); color: #fff; display: none;
+  }
+  #toast.err { background: var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1>PDF Text Editor</h1>
+  <span class="name" id="docName"></span>
+  <button id="addBtn" disabled title="Click anywhere on a page to add new text">+ Add text</button>
+  <button id="undoBtn" disabled>Undo</button>
+  <select id="zoomSel" title="Zoom">
+    <option value="1">100%</option><option value="1.25">125%</option>
+    <option value="1.5" selected>150%</option><option value="2">200%</option>
+  </select>
+  <label class="btn">Open PDF<input type="file" id="fileInput" accept="application/pdf,.pdf" hidden></label>
+  <button id="dlBtn" class="primary" disabled>Download PDF</button>
+</header>
+
+<div id="drop">
+  <h2>Drop a PDF here</h2>
+  <p>or click to choose a file. Then click any line of text to edit it.</p>
+</div>
+
+<div id="viewer"></div>
+
+<div id="editor">
+  <div class="orig" id="edOrig"></div>
+  <textarea id="edText" spellcheck="true"></textarea>
+  <div class="row">
+    <select id="edFamily" title="Font">
+      <option value="sans">Sans (Helvetica)</option>
+      <option value="serif">Serif (Times)</option>
+      <option value="mono">Mono (Courier)</option>
+    </select>
+    <label>Size <input type="number" id="edSize" min="3" max="200" step="0.5"></label>
+    <input type="color" id="edColor" title="Text colour">
+    <button class="toggle" id="edBold" type="button">B</button>
+    <button class="toggle i" id="edItalic" type="button">I</button>
+  </div>
+  <div class="row" id="fitRow">
+    <label><input type="checkbox" id="edFit" checked> Shrink to fit the original width</label>
+  </div>
+  <div class="row actions">
+    <button id="edDelete" type="button">Delete line</button>
+    <span class="spacer"></span>
+    <button id="edCancel" type="button">Cancel</button>
+    <button id="edApply" class="primary" type="button">Apply</button>
+  </div>
+  <div class="hint">Ctrl+Enter to apply · Esc to cancel</div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = { id: null, pages: [], zoom: 1.5, version: 0, current: null, addMode: false };
+
+function toast(msg, err = false) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = err ? "err" : ""; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", err ? 5000 : 2200);
+}
+
+async function api(url, opts = {}) {
+  const r = await fetch(url, opts);
+  if (!r.ok) {
+    let msg = r.statusText;
+    try { msg = (await r.json()).error || msg; } catch {}
+    throw new Error(msg);
+  }
+  return r.headers.get("content-type")?.includes("json") ? r.json() : r;
+}
+
+// ------------------------------------------------------------ upload
+async function upload(file) {
+  if (!file) return;
+  const fd = new FormData(); fd.append("file", file);
+  $("#drop").querySelector("h2").textContent = "Opening…";
+  try {
+    const res = await api("/api/upload", { method: "POST", body: fd });
+    Object.assign(state, { id: res.id, pages: res.pages, version: 0 });
+    $("#docName").textContent = file.name;
+    $("#drop").style.display = "none";
+    $("#viewer").style.display = "block";
+    ["#addBtn", "#dlBtn"].forEach(s => $(s).disabled = false);
+    updateUndo();
+    buildPages();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    $("#drop").querySelector("h2").textContent = "Drop a PDF here";
+  }
+}
+
+$("#fileInput").onchange = e => { upload(e.target.files[0]); e.target.value = ""; };
+const drop = $("#drop");
+drop.onclick = () => $("#fileInput").click();
+["dragenter", "dragover"].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+document.addEventListener("drop", e => upload(e.dataTransfer.files[0]));
+
+// ------------------------------------------------------------ rendering
+function buildPages() {
+  const v = $("#viewer"); v.innerHTML = "";
+  state.pages.forEach((p, i) => {
+    const el = document.createElement("div");
+    el.className = "page"; el.dataset.pno = i;
+    el.innerHTML = `<span class="pno">${i + 1}</span><img alt="Page ${i + 1}">`;
+    v.appendChild(el);
+    sizePage(el);
+    el.addEventListener("click", e => onPageClick(e, el));
+  });
+  // render pages lazily as they scroll into view
+  const io = new IntersectionObserver(entries => entries.forEach(en => {
+    if (en.isIntersecting && !en.target.dataset.loaded) { en.target.dataset.loaded = 1; renderPage(+en.target.dataset.pno); }
+  }), { rootMargin: "600px" });
+  v.querySelectorAll(".page").forEach(el => io.observe(el));
+}
+
+function sizePage(el) {
+  const p = state.pages[+el.dataset.pno];
+  el.style.width = p.w * state.zoom + "px";
+  el.style.height = p.h * state.zoom + "px";
+}
+
+async function renderPage(pno) {
+  const el = $(`.page[data-pno="${pno}"]`);
+  if (!el) return;
+  const img = el.querySelector("img");
+  const dpr = window.devicePixelRatio || 1;
+  const src = `/api/doc/${state.id}/page/${pno}.png?zoom=${state.zoom * dpr}&v=${state.version}&t=${Date.now()}`;
+  const linesP = api(`/api/doc/${state.id}/page/${pno}/lines`);
+  await new Promise(res => { img.onload = img.onerror = res; img.src = src; });
+  const lines = await linesP;
+  el.querySelectorAll(".line").forEach(n => n.remove());
+  const z = state.zoom;
+  for (const ln of lines) {
+    const d = document.createElement("div");
+    d.className = "line";
+    const [x0, y0, x1, y1] = ln.bbox;
+    Object.assign(d.style, { left: x0 * z - 2 + "px", top: y0 * z - 1 + "px", width: (x1 - x0) * z + 4 + "px", height: (y1 - y0) * z + 2 + "px" });
+    d.title = ln.text;
+    d.addEventListener("click", e => { e.stopPropagation(); openEditor({ ...ln, page: pno, action: "replace" }, d); });
+    el.appendChild(d);
+  }
+  el.classList.remove("loading");
+}
+
+// ------------------------------------------------------------ editor
+function onPageClick(e, el) {
+  if (!state.addMode) return;
+  const r = el.getBoundingClientRect();
+  const x = (e.clientX - r.left) / state.zoom, y = (e.clientY - r.top) / state.zoom;
+  openEditor({ page: +el.dataset.pno, action: "add", text: "", origin: [x, y + 4], size: 12,
+               family: "sans", bold: false, italic: false, color: "#000000" }, null, e.pageX, e.pageY);
+}
+
+function openEditor(item, anchorEl, px, py) {
+  closeEditor();
+  state.current = item;
+  const ed = $("#editor");
+  $("#edOrig").textContent = item.action === "replace" ? `Original: "${item.text}"  ·  ${item.font} ${item.size}pt` : "New text";
+  $("#edText").value = item.text;
+  $("#edFamily").value = item.family;
+  $("#edSize").value = item.size;
+  $("#edColor").value = item.color;
+  $("#edBold").classList.toggle("active", item.bold);
+  $("#edItalic").classList.toggle("active", item.italic);
+  $("#fitRow").style.display = item.action === "replace" ? "" : "none";
+  $("#edDelete").style.display = item.action === "replace" ? "" : "none";
+  if (anchorEl) {
+    anchorEl.classList.add("sel");
+    const r = anchorEl.getBoundingClientRect();
+    px = r.left + window.scrollX; py = r.bottom + window.scrollY + 6;
+  }
+  ed.style.display = "block";
+  const maxX = window.scrollX + document.documentElement.clientWidth - ed.offsetWidth - 10;
+  ed.style.left = Math.max(10, Math.min(px, maxX)) + "px";
+  ed.style.top = py + "px";
+  const t = $("#edText"); t.focus(); t.select();
+}
+
+function closeEditor() {
+  $("#editor").style.display = "none";
+  document.querySelectorAll(".line.sel").forEach(n => n.classList.remove("sel"));
+  state.current = null;
+}
+
+["#edBold", "#edItalic"].forEach(s => $(s).onclick = () => $(s).classList.toggle("active"));
+$("#edCancel").onclick = closeEditor;
+$("#edApply").onclick = () => applyEdit(false);
+$("#edDelete").onclick = () => applyEdit(true);
+$("#edText").addEventListener("keydown", e => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); applyEdit(false); }
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") { closeEditor(); setAddMode(false); }
+  if (e.key === "z" && (e.ctrlKey || e.metaKey) && !e.target.closest("textarea")) { e.preventDefault(); undo(); }
+});
+document.addEventListener("mousedown", e => {
+  if (state.current && !e.target.closest("#editor") && !e.target.closest(".line") && !state.addMode) closeEditor();
+});
+
+async function applyEdit(del) {
+  const it = state.current;
+  if (!it) return;
+  const text = del ? "" : $("#edText").value.replace(/\n/g, " ");
+  const body = {
+    page: it.page, action: it.action, bbox: it.bbox, origin: it.origin, text,
+    size: parseFloat($("#edSize").value) || it.size,
+    color: $("#edColor").value, family: $("#edFamily").value,
+    bold: $("#edBold").classList.contains("active"), italic: $("#edItalic").classList.contains("active"),
+    fit: $("#edFit").checked,
+  };
+  const unchanged = it.action === "replace" && !del && text === it.text && body.size === it.size &&
+    body.color === it.color && body.family === it.family && body.bold === it.bold && body.italic === it.italic;
+  if (unchanged || (it.action === "add" && !text.trim())) { closeEditor(); return; }
+  closeEditor();
+  if (it.action === "add") setAddMode(false);
+  const pageEl = $(`.page[data-pno="${it.page}"]`);
+  pageEl.classList.add("loading");
+  try {
+    await api(`/api/doc/${state.id}/edit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    state.version++;
+    updateUndo();
+    await renderPage(it.page);
+  } catch (e) {
+    pageEl.classList.remove("loading");
+    toast("Edit failed: " + e.message, true);
+  }
+}
+
+// ------------------------------------------------------------ toolbar
+function setAddMode(on) {
+  state.addMode = on;
+  document.body.classList.toggle("add-mode", on);
+  $("#addBtn").classList.toggle("active", on);
+  if (on) toast("Click on a page where the new text should go");
+}
+$("#addBtn").onclick = () => { closeEditor(); setAddMode(!state.addMode); };
+
+function updateUndo() { $("#undoBtn").disabled = state.version === 0; }
+async function undo() {
+  if (!state.id || state.version === 0) return;
+  closeEditor();
+  const res = await api(`/api/doc/${state.id}/undo`, { method: "POST" });
+  state.version = res.version;
+  updateUndo();
+  rerenderAll();
+}
+$("#undoBtn").onclick = undo;
+
+function rerenderAll() {
+  document.querySelectorAll(".page").forEach(el => {
+    sizePage(el);
+    if (el.dataset.loaded) renderPage(+el.dataset.pno);
+  });
+}
+$("#zoomSel").onchange = e => { state.zoom = parseFloat(e.target.value); closeEditor(); rerenderAll(); };
+$("#dlBtn").onclick = () => { location.href = `/api/doc/${state.id}/download`; };
+</script>
+</body>
+</html>
