@@ -1,4 +1,3 @@
-﻿# Netlify: serve the browser-only editor (no build step, no server)
+# Netlify: serve the browser-only editor (no build step, no server)
 [build]
   publish = "web"
-  command = ""
